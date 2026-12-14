@@ -111,7 +111,13 @@ class parsing:
 
     def clear_parameter(self) -> None:
 
-        for attr in self.__slots__:
+        clear_slots = getattr(self, "__slots__", (
+            "txt_lines", "source_file", "device", "revision", "keyword",
+            "regmap", "regpage", "addr_range", "file_path", "file_name",
+            "trg_kmsg", "parsing_file", "adc_file",
+        ))
+
+        for attr in clear_slots:
             setattr(self, attr, None)
         self.trg_kmsg = False 
         self.trg_sc_rel = 0
@@ -178,6 +184,41 @@ class parsing:
         handler.write(message+"\n")
 
 
+    def get_dump_codes(self):
+
+        dump_codes = [f"{self.device}_dump_registers"]
+
+        if "sc85853" in self.device:
+            dump_codes.extend([
+                "SC85853_dump_registers",
+                "sc85853_dump_registers",
+            ])
+
+        return list(dict.fromkeys(dump_codes))
+
+
+    def find_dump_code(self, data, dump_codes):
+
+        for dump_code in dump_codes:
+            pattern = rf"\b{re.escape(dump_code)}\b\s*:?\s*"
+            if "sc85853" in self.device:
+                pattern += r"(?=\[0x[0-9a-f]+\]\s*0x[0-9a-f]+\s*(?:,|$))"
+            match = re.search(pattern, data, re.IGNORECASE)
+            if match:
+                return match.group(0)
+
+        return None
+
+
+    def write_adc_row(self, values, adc_values=()):
+        if "sc85853" in self.device:
+            values = values + [None] * (len(self.__adc__) - len(values))
+            if not adc_values:
+                adc_values = [None] * len(self.adc_range)
+
+        log.output_csv(message=[*values, *adc_values])
+
+
     def get_timestamp(self, content) -> str:
 
         match = re.search(r'\[\s*(\d+\.\d+)\]', content)
@@ -202,10 +243,14 @@ class parsing:
         self.print_comment(f"start adc log         -> save to {self.adc_file}", 0, "blue")
 
         log.output_set_filename(title=self.adc_file)
-        log.output_csv(message=(self.__adc__+sorted(self.adc_range))) # append sorted adc list at the end of __adc__
+        adc_columns = self.__adc__.copy()
+        if "sc85853" in self.device:
+            # Keep the PPS VBUS column name and distinguish the DC status reading.
+            adc_columns[14] = "dc_status_vbus"
+        log.output_csv(message=adc_columns + sorted(self.adc_range))
         
         self.trg_sc_rel = 0 # driver version
-        dump_code = self.device + "_dump_registers "
+        dump_codes = self.get_dump_codes()
 
         with tqdm(total=100, desc="Parsing progress ", unit="%") as pbar:
 
@@ -220,6 +265,7 @@ class parsing:
                     # -------------------------------------------------------------------------------------------------
                     decoded_line = re.sub(r"\n", "", line.decode("utf-8", errors="ignore")).rstrip() # remove line feed
                     # -------------------------------------------------------------------------------------------------
+                    matched_dump_code = self.find_dump_code(decoded_line, dump_codes)
                     
                     if re.search(r"SC_REL", decoded_line, re.IGNORECASE):
                         driver_version = r"SC_REL\((.*?)\)"
@@ -286,7 +332,7 @@ class parsing:
 
                     # -----------------------------------------------------------------------------------------------
 
-                    if any(keyword in decoded_line for keyword in self.keyword):
+                    if any(keyword in decoded_line for keyword in self.keyword) or matched_dump_code:
 
                         try:
                             if "adc done flag" in decoded_line:
@@ -297,9 +343,9 @@ class parsing:
                         except:
                             pass
                         
-                        if dump_code in decoded_line:
+                        if matched_dump_code:
 
-                            ret_reglog = self.reg_matching(dump_code=dump_code, data=decoded_line)
+                            ret_reglog = self.reg_matching(dump_code=matched_dump_code, data=decoded_line)
                             reg_log = ""
 
                             if ret_reglog is not None:  # list type register value return
@@ -421,7 +467,7 @@ class parsing:
                                                 diff_pps_vbus = pps_vol - vbus_adc
                                                 self.store_ppsv = pps_vol
                                                 to_dump_text = f"        // pps request : pps_vol({pps_vol:.03f}V) - vbus_adc({vbus_adc:.03f}V) = {diff_pps_vbus:.03f}V"
-                                                log.output_csv(message=[time_stamp, pps_vol, pps_cur, vbus_adc, diff_pps_vbus])
+                                                self.write_adc_row([time_stamp, pps_vol, pps_cur, vbus_adc, diff_pps_vbus])
                                             except:
                                                 pass
                                     
@@ -453,9 +499,14 @@ class parsing:
                                             self.print_comment(f"{err_comment}", line_num, "red")
                                     
                                     elif scan_item.lower() in {"retry charging start", "maximum retries reached"}:
-                                        retry_match = re.search(r'sc_charger_check_active_state:\s*(.*)', decoded_line)
-                                        if retry_match:
-                                            retry_result = retry_match.group(1)
+                                        retry_match = re.search(
+                                            r'sc_charger_check_active_state:\s*(.*)', decoded_line, re.IGNORECASE
+                                        )
+                                        if not retry_match:
+                                            retry_match = re.search(
+                                                rf"({re.escape(scan_item)}.*)", decoded_line, re.IGNORECASE
+                                            )
+                                        retry_result = retry_match.group(1) if retry_match else decoded_line
 
                                         to_dump_text = f"        // retry keyword : {retry_result}"
                                         self.print_comment(f"retry keyword : {retry_result}", line_num, "red")
@@ -527,7 +578,8 @@ class parsing:
             splited_data = splited_data.rstrip(", ").rstrip(", ").rstrip("\n")
             # if splited_data.endswith(",\n"):
             #     splited_data = splited_data[:-2]
-            pairs = splited_data.split(", ")
+            separator = "," if "sc85853" in self.device else ", "
+            pairs = splited_data.split(separator)
 
             datas = {} # key=register (int), value=value (int)
             ret = list()
@@ -578,8 +630,8 @@ class parsing:
                 999999, 999999, 999999, 999999, 999999,
                 999999, 999999, 999999, 999999, 999999,
                 999999, 999999, 999999, 999999, 999999,
-                999999, 999999] + sorted_adc
-            log.output_csv(message=adc_log)
+                999999, 999999]
+            self.write_adc_row(adc_log, sorted_adc)
 
             for addr in self.addr_range:                
                 temp = [0 for _ in range(8)]
@@ -810,17 +862,16 @@ class parsing:
             vwpc_value = int(vwpc_match.group(1))/re_scale if vwpc_match else None
             vbat_dcic_value = int(vbat_dcic_match.group(1))/re_scale if vbat_dcic_match else None
 
-            if self.store_ppsv != None:
-                if vbus_value/self.store_ppsv*100 > 50:
+            calculated_r_vbus = 999999
+            calculated_r_vwpc = 999999
+
+            if self.store_ppsv != None and iin_value not in [None, 0]:
+                if vbus_value != None and vbus_value/self.store_ppsv*100 > 50:
                     calculated_r_vbus = (self.store_ppsv - vbus_value) / iin_value * 1000
                     # print(f"r1 = ({self.store_ppsv}-{vbus_value})/{iin_value}*1000 = {calculated_r_vbus}")
-                else:
-                    calculated_r_vbus = 999999
-                if vwpc_value/self.store_ppsv*100 > 50:
+                if vwpc_value != None and vwpc_value/self.store_ppsv*100 > 50:
                     calculated_r_vwpc = (self.store_ppsv - vwpc_value) / iin_value * 1000
                     # print(f"r2 = ({self.store_ppsv}-{vwpc_value})/{iin_value}*1000 = {calculated_r_vwpc}")
-                else:
-                    calculated_r_vwpc = 999999
 
             try:
                 vbat_diff = vbat_target_value - vbat_ifpm_value
@@ -863,7 +914,7 @@ class parsing:
                             iin_target_value, iin_value      , iin_diff     , vbat_target_value, vbat_ifpm_value,
                             vbat_diff,        vbat_dcic_value, vbat_adc_diff, power_value      , vbus_value     ,
                             vwpc_value,       calculated_r_vbus,              calculated_r_vwpc, self.batt_curr]
-                log.output_csv(message=csv_list)
+                self.write_adc_row(csv_list)
                 
                 self.batt_curr = 999999
                 
